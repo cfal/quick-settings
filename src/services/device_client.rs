@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::services::deviced::{default_socket_path, BluetoothDevice, DaemonRequest, DaemonResponse};
-use crate::services::AudioOutput;
+use crate::services::deviced::{BluetoothDevice, DaemonRequest, DaemonResponse, Radio};
 use crate::services::network::WifiNetwork;
+use crate::services::AudioOutput;
 
 pub struct DeviceClient {
     socket_path: PathBuf,
@@ -16,12 +16,6 @@ impl DeviceClient {
     #[allow(dead_code)]
     pub fn new(socket_path: PathBuf) -> Self {
         Self { socket_path }
-    }
-
-    pub fn default() -> Self {
-        Self {
-            socket_path: default_socket_path(),
-        }
     }
 
     async fn send<T: DeserializeOwned>(&self, request: &DaemonRequest) -> Result<T> {
@@ -39,8 +33,16 @@ impl DeviceClient {
 
         let mut line = String::new();
         reader.read_line(&mut line).await?;
-        let resp: DaemonResponse<T> = serde_json::from_str(&line)?;
-        resp.into_result()
+        let resp: DaemonResponse<serde_json::Value> = serde_json::from_str(&line)?;
+        resp.decode()
+    }
+
+    pub async fn radio_enabled(&self, radio: Radio) -> Result<bool> {
+        self.send(&DaemonRequest::RadioEnabled { radio }).await
+    }
+
+    pub async fn set_radio(&self, radio: Radio, enabled: bool) -> Result<bool> {
+        self.send(&DaemonRequest::SetRadio { radio, enabled }).await
     }
 
     pub async fn wifi_list(&self) -> Result<Vec<WifiNetwork>> {
@@ -49,14 +51,6 @@ impl DeviceClient {
 
     pub async fn wifi_connected(&self) -> Result<Option<WifiNetwork>> {
         self.send(&DaemonRequest::WifiConnected).await
-    }
-
-    pub async fn wifi_connect(&self, ssid: &str) -> Result<()> {
-        self.send::<serde_json::Value>(&DaemonRequest::WifiConnect {
-            ssid: ssid.to_string(),
-        })
-        .await?;
-        Ok(())
     }
 
     pub async fn wifi_disconnect(&self) -> Result<()> {
@@ -94,10 +88,8 @@ impl DeviceClient {
     }
 
     pub async fn audio_set_default(&self, id: &str) -> Result<()> {
-        self.send::<serde_json::Value>(&DaemonRequest::AudioSetDefault {
-            id: id.to_string(),
-        })
-        .await?;
+        self.send::<serde_json::Value>(&DaemonRequest::AudioSetDefault { id: id.to_string() })
+            .await?;
         Ok(())
     }
 }

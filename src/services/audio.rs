@@ -7,7 +7,7 @@ use super::{AudioOutput, AudioState};
 
 /// Audio service backed on wpctl (PipeWire/WirePlumber control).
 #[allow(dead_code)]
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AudioService {
     state: Arc<RwLock<AudioState>>,
 }
@@ -16,15 +16,7 @@ impl AudioService {
     /// Create audio service.
     #[allow(dead_code)]
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(RwLock::new(AudioState {
-                volume: 0.0,
-                is_muted: false,
-                volume_percent: 0,
-                default_output: None,
-                outputs: Vec::new(),
-            })),
-        }
+        Self::default()
     }
 
     /// Get audio outputs from wpctl status.
@@ -119,7 +111,7 @@ fn shorten_device_name(name: &str) -> String {
 
     // For other devices (like Speaker), limit to 35 characters
     if clean_name.len() > 35 {
-        format!("{}...", &clean_name[..32])
+        format!("{}...", clean_name.chars().take(32).collect::<String>())
     } else {
         clean_name
     }

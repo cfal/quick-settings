@@ -1,29 +1,47 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{ensure, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 /// Default socket path for the device daemon
-pub fn default_socket_path() -> PathBuf {
-    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("niri-bar-deviced.sock");
-    }
-    PathBuf::from("/tmp/niri-bar-deviced.sock")
+pub fn default_socket_path() -> Result<PathBuf> {
+    let runtime =
+        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?);
+    ensure!(runtime.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
+    let metadata = runtime
+        .metadata()
+        .context("Read XDG_RUNTIME_DIR metadata")?;
+    ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "XDG_RUNTIME_DIR must be a private directory"
+    );
+    Ok(runtime.join("quick-settings-deviced.sock"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BluetoothDevice {
     pub name: String,
     pub mac: String,
     pub connected: bool,
+    pub paired: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Radio {
+    Wifi,
+    Bluetooth,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
+    RadioEnabled { radio: Radio },
+    SetRadio { radio: Radio, enabled: bool },
     WifiList,
     WifiConnected,
-    WifiConnect { ssid: String },
     WifiDisconnect,
     BluetoothList,
     BluetoothConnected,
@@ -58,12 +76,17 @@ impl<T> DaemonResponse<T> {
             error: Some(msg.into()),
         }
     }
+}
 
-    pub fn into_result(self) -> Result<T> {
+impl DaemonResponse<Value> {
+    pub fn decode<T: DeserializeOwned>(self) -> Result<T> {
         if self.ok {
-            self.data.context("missing data in ok response")
+            // A successful query can return JSON null, for example with no connected device.
+            Ok(serde_json::from_value(self.data.unwrap_or(Value::Null))?)
         } else {
-            Err(anyhow::anyhow!(self.error.unwrap_or_else(|| "unknown error".into())))
+            Err(anyhow::anyhow!(self
+                .error
+                .unwrap_or_else(|| "unknown error".into())))
         }
     }
 }

@@ -1,43 +1,36 @@
-#!/bin/bash
-# Startup script for niri-bar and deviced daemon
+#!/usr/bin/env bash
+# Run Quick Settings and its device daemon in the current graphical session.
+set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_DIR="$SCRIPT_DIR/target/release"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+bin_dir="$script_dir/target/release"
+: "${XDG_RUNTIME_DIR:?Start Quick Settings from your graphical session}"
 
-# Check if binaries exist
-if [ ! -f "$BIN_DIR/niri-bar" ] || [ ! -f "$BIN_DIR/deviced" ]; then
-    echo "Error: Binaries not found. Run 'cargo build --release' first."
+if [[ ! -x "$bin_dir/qs" || ! -x "$bin_dir/deviced" ]]; then
+    echo "Build Quick Settings first with cargo build --release --locked." >&2
     exit 1
 fi
 
-# Kill existing instances
-pkill -f "deviced" 2>/dev/null
-pkill -f "niri-bar" 2>/dev/null
-sleep 0.5
+umask 077
+exec 9>"$XDG_RUNTIME_DIR/quick-settings-launch.lock"
+if ! flock -n 9; then
+    echo "Quick Settings is already running." >&2
+    exit 1
+fi
 
-# Start daemon in background
-echo "Starting deviced daemon..."
-"$BIN_DIR/deviced" > /tmp/deviced.log 2>&1 &
-DAEMON_PID=$!
-
-# Wait for daemon socket
-SOCKET="${XDG_RUNTIME_DIR:-/tmp}/niri-bar-deviced.sock"
-for i in {1..10}; do
-    if [ -S "$SOCKET" ]; then
-        echo "Daemon ready (PID: $DAEMON_PID)"
-        break
+pids=()
+cleanup() {
+    if (( ${#pids[@]} )); then
+        kill -- "${pids[@]}" 2>/dev/null || true
+        wait "${pids[@]}" 2>/dev/null || true
     fi
-    sleep 0.2
-done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if [ ! -S "$SOCKET" ]; then
-    echo "Error: Daemon failed to start"
-    exit 1
-fi
-
-# Start bar
-echo "Starting niri-bar..."
-"$BIN_DIR/niri-bar"
-
-# Cleanup on exit
-kill $DAEMON_PID 2>/dev/null
+"$bin_dir/deviced" 9>&- &
+pids+=("$!")
+"$bin_dir/qs" 9>&- &
+pids+=("$!")
+wait -n "${pids[@]}"

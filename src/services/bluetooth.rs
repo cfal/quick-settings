@@ -31,6 +31,40 @@ impl BluetoothService {
         Self { connection: None }
     }
 
+    async fn adapter(&self) -> Result<Proxy<'_>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| anyhow!("No D-Bus connection"))?;
+        let manager = ObjectManagerProxy::builder(connection)
+            .destination(BLUEZ_SERVICE)?
+            .path("/")?
+            .build()
+            .await?;
+        let path = manager
+            .get_managed_objects()
+            .await?
+            .into_iter()
+            .filter_map(|(path, interfaces)| {
+                interfaces
+                    .contains_key("org.bluez.Adapter1")
+                    .then_some(path)
+            })
+            .min_by(|left, right| left.as_str().cmp(right.as_str()))
+            .ok_or_else(|| anyhow!("No Bluetooth adapter found"))?;
+        Ok(Proxy::new(connection, BLUEZ_SERVICE, path, "org.bluez.Adapter1").await?)
+    }
+
+    pub async fn powered(&self) -> Result<bool> {
+        Ok(self.adapter().await?.get_property("Powered").await?)
+    }
+
+    pub async fn set_powered(&self, enabled: bool) -> Result<bool> {
+        let adapter = self.adapter().await?;
+        adapter.set_property("Powered", enabled).await?;
+        self.powered().await
+    }
+
     #[allow(dead_code)]
     pub async fn list_devices(&self) -> Result<Vec<BluetoothDevice>> {
         let connection = self
@@ -55,6 +89,14 @@ impl BluetoothService {
             }
         }
 
+        devices.sort_by_cached_key(|d| {
+            (
+                !d.connected,
+                !d.paired,
+                d.name.to_lowercase(),
+                d.mac.clone(),
+            )
+        });
         Ok(devices)
     }
 
@@ -126,18 +168,23 @@ impl BluetoothService {
     }
 
     fn parse_device(props: &HashMap<String, OwnedValue>) -> Option<BluetoothDevice> {
+        let paired = props
+            .get("Paired")
+            .and_then(|value| value.downcast_ref::<bool>().ok())
+            .unwrap_or(false);
+
         let address = props
             .get("Address")
             .and_then(|v| v.downcast_ref::<String>().ok())
             .map(|s| s.to_string())?;
 
         let name = props
-            .get("Name")
+            .get("Alias")
             .and_then(|v| v.downcast_ref::<String>().ok())
             .map(|s| s.to_string())
             .or_else(|| {
                 props
-                    .get("Alias")
+                    .get("Name")
                     .and_then(|v| v.downcast_ref::<String>().ok())
                     .map(|s| s.to_string())
             })
@@ -152,6 +199,28 @@ impl BluetoothService {
             name,
             mac: address,
             connected,
+            paired,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_known_unpaired_devices() {
+        let mut props = HashMap::new();
+        props.insert("Address".into(), zbus::zvariant::Str::from("device").into());
+        let first = BluetoothService::parse_device(&props).unwrap();
+        assert!(!first.paired);
+        assert_eq!(first.name, "device");
+        props.insert("Paired".into(), true.into());
+        props.insert(
+            "Alias".into(),
+            zbus::zvariant::Str::from("Headphones").into(),
+        );
+        let headphones = BluetoothService::parse_device(&props).unwrap();
+        assert!(headphones.paired);
+        assert_eq!(headphones.name, "Headphones");
     }
 }

@@ -1,19 +1,36 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use uuid::Uuid;
+use zbus::zvariant::OwnedObjectPath;
 use zbus::{zvariant::Value, Connection, Proxy};
 
 #[allow(dead_code)]
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
 #[allow(dead_code)]
-const AP_SECURITY_NONE: u32 = 0;
+const PSK: u32 = 0x100;
+const SAE: u32 = 0x400;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn personal_auth(flags: u32) -> Option<&'static str> {
+    if flags & PSK != 0 {
+        Some("wpa-psk")
+    } else if flags & SAE != 0 {
+        Some("sae")
+    } else {
+        None
+    }
+}
+
+pub enum Join {
+    Requested,
+    NeedsPassword,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WifiNetwork {
     pub ssid: String,
     pub strength: u8,
     pub secure: bool,
+    pub personal: Option<String>,
     pub connected: bool,
     pub path: String,
 }
@@ -38,6 +55,34 @@ impl NetworkService {
         Self { connection: None }
     }
 
+    async fn manager(&self) -> Result<Proxy<'_>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| anyhow!("No D-Bus connection"))?;
+        Ok(Proxy::new(
+            connection,
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+        )
+        .await?)
+    }
+
+    pub async fn wifi_enabled(&self) -> Result<bool> {
+        Ok(self
+            .manager()
+            .await?
+            .get_property("WirelessEnabled")
+            .await?)
+    }
+
+    pub async fn set_wifi_enabled(&self, enabled: bool) -> Result<bool> {
+        let manager = self.manager().await?;
+        manager.set_property("WirelessEnabled", enabled).await?;
+        self.wifi_enabled().await
+    }
+
     #[allow(dead_code)]
     pub async fn get_wifi_networks(&self) -> Result<Vec<WifiNetwork>> {
         let connection = self
@@ -45,6 +90,9 @@ impl NetworkService {
             .as_ref()
             .ok_or_else(|| anyhow!("No D-Bus connection"))?;
 
+        if !self.wifi_enabled().await? {
+            return Ok(Vec::new());
+        }
         let mut networks = Vec::new();
 
         // Find WiFi device and get access points
@@ -53,11 +101,8 @@ impl NetworkService {
         {
             let active_ssid = self.get_active_ssid(connection, &device_path).await;
 
-            // Request scan and get APs
-            let _ = wifi_proxy
-                .call_method("RequestScan", &(HashMap::<String, Value>::new()))
-                .await;
-
+            // NetworkManager keeps its own cache fresh. Opening the page
+            // must not force a new radio scan on every refresh.
             let aps: Vec<zbus::zvariant::OwnedObjectPath> = wifi_proxy
                 .call_method("GetAccessPoints", &())
                 .await?
@@ -74,7 +119,9 @@ impl NetworkService {
                         ssid_map
                             .entry(network.ssid.clone())
                             .and_modify(|e| {
-                                if network.strength > e.strength {
+                                if (network.connected, network.secure, network.strength)
+                                    > (e.connected, e.secure, e.strength)
+                                {
                                     *e = network.clone();
                                 }
                             })
@@ -86,65 +133,101 @@ impl NetworkService {
             networks.extend(ssid_map.into_values());
         }
 
-        networks.sort_by(|a, b| b.strength.cmp(&a.strength));
+        networks.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then(b.strength.cmp(&a.strength))
+                .then(a.ssid.cmp(&b.ssid))
+        });
         Ok(networks)
     }
 
     #[allow(dead_code)]
     pub async fn get_connected_network(&self) -> Result<Option<WifiNetwork>> {
-        let networks = self.get_wifi_networks().await?;
-        Ok(networks.into_iter().find(|n| n.connected))
-    }
-
-    #[allow(dead_code)]
-    pub async fn connect_network(&self, ssid: &str) -> Result<()> {
+        if !self.wifi_enabled().await? {
+            return Ok(None);
+        }
         let connection = self
             .connection
             .as_ref()
             .ok_or_else(|| anyhow!("No D-Bus connection"))?;
+        let Some((_, wifi, active_ssid)) = self.find_wifi_device(connection).await? else {
+            return Ok(None);
+        };
+        let path: zbus::zvariant::OwnedObjectPath = wifi.get_property("ActiveAccessPoint").await?;
+        if path.as_str() == "/" {
+            return Ok(None);
+        }
+        Ok(Some(
+            Self::parse_access_point(connection, &path, &active_ssid).await?,
+        ))
+    }
 
-        let (device_path, wifi_proxy, _) = self
+    #[allow(dead_code)]
+    // Run in the popup's worker runtime. A new passphrase goes directly
+    // to NetworkManager, never through the daemon, CLI arguments or logs.
+    pub async fn join(&self, chosen: &WifiNetwork, password: Option<&str>) -> Result<Join> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| anyhow!("NetworkManager unavailable"))?;
+        let (device, wifi, _) = self
             .find_wifi_device(connection)
             .await?
-            .ok_or_else(|| anyhow!("No WiFi device found"))?;
-
-        let aps: Vec<zbus::zvariant::OwnedObjectPath> = wifi_proxy
+            .ok_or_else(|| anyhow!("No Wi-Fi device found"))?;
+        let aps: Vec<OwnedObjectPath> = wifi
             .call_method("GetAccessPoints", &())
             .await?
             .body()
             .deserialize()?;
-
-        for ap_path in aps {
-            if let Ok(ap_ssid) = Self::get_ap_ssid(connection, &ap_path).await {
-                if ap_ssid == ssid {
-                    let connection_path = self.find_or_create_connection(connection, ssid).await?;
-
-                    let nm_proxy = Proxy::new(
-                        connection,
-                        "org.freedesktop.NetworkManager",
-                        "/org/freedesktop/NetworkManager",
-                        "org.freedesktop.NetworkManager",
-                    )
+        let path = aps
+            .into_iter()
+            .find(|p| p.as_str() == chosen.path)
+            .ok_or_else(|| anyhow!("The access point has disappeared. Select a network again."))?;
+        let live = Self::parse_access_point(connection, &path, &None).await?;
+        anyhow::ensure!(
+            live.ssid == chosen.ssid
+                && live.secure == chosen.secure
+                && live.personal == chosen.personal,
+            "The network changed. Select it again."
+        );
+        let manager = self.manager().await?;
+        if password.is_none() {
+            if let Some(profile) = self.saved_profile(connection, chosen).await? {
+                manager
+                    .call_method("ActivateConnection", &(profile, &device, &path))
                     .await?;
-
-                    let _: zbus::zvariant::OwnedObjectPath = nm_proxy
-                        .call_method(
-                            "ActivateConnection",
-                            &(connection_path, &device_path, &ap_path),
-                        )
-                        .await?
-                        .body()
-                        .deserialize()?;
-
-                    return Ok(());
-                }
+                return Ok(Join::Requested);
             }
         }
-
-        Err(anyhow!("Network {ssid} not found"))
+        let mut settings: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
+        if chosen.secure {
+            let auth = chosen
+                .personal
+                .as_deref()
+                .ok_or_else(|| anyhow!("Use Wi-Fi Settings to set up this network."))?;
+            let Some(secret) = password else {
+                return Ok(Join::NeedsPassword);
+            };
+            settings.insert(
+                "802-11-wireless-security",
+                HashMap::from([
+                    ("key-mgmt", Value::from(auth)),
+                    ("psk", Value::from(secret)),
+                ]),
+            );
+        }
+        // The AP object supplies the SSID and radio details. Do not pass on
+        // errors containing the connection settings.
+        manager
+            .call_method("AddAndActivateConnection", &(settings, &device, &path))
+            .await
+            .map_err(|_| {
+                anyhow!("Unable to add this connection. Check the password or open Wi-Fi Settings.")
+            })?;
+        Ok(Join::Requested)
     }
 
-    #[allow(dead_code)]
     pub async fn disconnect_network(&self) -> Result<()> {
         let connection = self
             .connection
@@ -416,16 +499,17 @@ impl NetworkService {
             ssid,
             strength,
             secure,
+            personal: personal_auth(wpa_flags | rsn_flags).map(String::from),
             connected,
             path: ap_path.to_string(),
         })
     }
 
-    async fn find_or_create_connection(
+    async fn saved_profile(
         &self,
         connection: &Connection,
-        ssid: &str,
-    ) -> Result<zbus::zvariant::OwnedObjectPath> {
+        selected: &WifiNetwork,
+    ) -> Result<Option<OwnedObjectPath>> {
         let settings_proxy = Proxy::new(
             connection,
             "org.freedesktop.NetworkManager",
@@ -454,40 +538,34 @@ impl NetworkService {
                     .body()
                     .deserialize::<HashMap<String, HashMap<String, Value>>>()
                 {
-                    if let Some(id_val) = map.get("connection").and_then(|cs| cs.get("id")) {
-                        if let Ok(id_str) = Self::value_to_string(id_val) {
-                            if id_str == ssid {
-                                return Ok(conn_path.clone());
-                            }
+                    let saved_ssid = map.get("802-11-wireless").and_then(|wifi| wifi.get("ssid"));
+                    if let Some(value) = saved_ssid {
+                        let bytes: std::result::Result<Vec<u8>, _> = value.try_clone()?.try_into();
+                        if matches!(bytes.as_deref(), Ok(saved) if saved == selected.ssid.as_bytes())
+                        {
+                            anyhow::ensure!(
+                                map.contains_key("802-11-wireless-security") == selected.secure,
+                                "Security differs from the saved profile. Open Wi-Fi Settings."
+                            );
+                            return Ok(Some(conn_path.clone()));
                         }
                     }
                 }
             }
         }
 
-        // Create new connection
-        let mut connection_settings: HashMap<String, HashMap<String, Value>> = HashMap::new();
-
-        let mut connection_section = HashMap::new();
-        connection_section.insert("id".to_string(), Value::new(ssid.to_string()));
-        connection_section.insert("type".to_string(), Value::new("802-11-wireless"));
-        connection_section.insert("uuid".to_string(), Value::new(Uuid::new_v4().to_string()));
-        connection_settings.insert("connection".to_string(), connection_section);
-
-        let mut wifi_section = HashMap::new();
-        wifi_section.insert("ssid".to_string(), Value::new(ssid.as_bytes()));
-        connection_settings.insert("802-11-wireless".to_string(), wifi_section);
-
-        let new_path: zbus::zvariant::OwnedObjectPath = settings_proxy
-            .call_method("AddConnection", &(connection_settings))
-            .await?
-            .body()
-            .deserialize()?;
-
-        Ok(new_path)
+        Ok(None)
     }
+}
 
-    fn value_to_string(val: &Value) -> Result<String> {
-        Ok(val.try_into()?)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn auth_types() {
+        assert_eq!(personal_auth(0x200), None);
+        assert_eq!(personal_auth(0), None);
+        assert_eq!(personal_auth(0x400), Some("sae"));
+        assert_eq!(personal_auth(0x500), Some("wpa-psk"));
     }
 }

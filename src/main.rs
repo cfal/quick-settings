@@ -1,66 +1,40 @@
-mod ipc;
-mod services;
-mod state;
 mod ui;
-mod utils;
 
 use anyhow::Result;
 use gtk4::prelude::*;
-use gtk4::{glib, Application};
+use gtk4::{gio, glib, Application};
+use qs::services;
+use services::{device_client::DeviceClient, deviced::default_socket_path};
 use std::sync::Arc;
-use tokio::sync::RwLock;
-
-use state::AppState;
 use ui::quick_settings::QuickSettings;
 
-const APP_ID: &str = "com.niri.bar";
-
 fn main() -> Result<()> {
-    // Initialize GTK
+    let client = Arc::new(DeviceClient::new(default_socket_path()?));
     gtk4::init()?;
-
-    // Create the GTK application
-    let app = Application::builder().application_id(APP_ID).build();
-
-    // Create shared state
-    let state = Arc::new(RwLock::new(AppState::new()));
-
-    // Clone for closures
-    let state_clone = Arc::clone(&state);
-
-    app.connect_activate(move |app| {
-        // Build the quick settings panel (hidden by default)
-        let quick_settings = QuickSettings::new(app, Arc::clone(&state_clone));
-
-        // Setup signal handler for SIGUSR1 to toggle panel
-        let qs_clone = Arc::clone(&quick_settings);
-        glib::unix_signal_add_local(10, move || {
-            // SIGUSR1 = 10 on Unix
-            let qs = Arc::clone(&qs_clone);
-            glib::spawn_future_local(async move {
-                qs.toggle().await;
-            });
-            glib::ControlFlow::Continue
-        });
-
-        // Don't show initially - waybar will trigger it
-        // quick_settings.show();
-    });
-
-    // Start the async runtime in a separate thread
-    let state_async = Arc::clone(&state);
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            // Start IPC listener
-            if let Err(e) = ipc::niri::start_listener(state_async).await {
-                eprintln!("IPC listener error: {}", e);
+    let app = Application::builder()
+        .application_id("com.niri.bar")
+        .build();
+    app.connect_startup(move |app| {
+        let popup = QuickSettings::new(app, Arc::clone(&client));
+        let panel = gio::SimpleAction::new(
+            "panel",
+            Some(&<(String, i32, String)>::static_variant_type()),
+        );
+        let target = popup.clone();
+        panel.connect_activate(move |_, arg| {
+            if let Some((page, x, outputs)) =
+                arg.and_then(glib::Variant::get::<(String, i32, String)>)
+            {
+                target.toggle(&page, x, &outputs);
             }
         });
+        app.add_action(&panel);
+        let toggle = gio::SimpleAction::new("toggle", None);
+        toggle.connect_activate(move |_, _| popup.toggle("main", -1, ""));
+        app.add_action(&toggle);
     });
-
-    // Run the GTK main loop
+    // A cold start registers the actions and leaves the window hidden.
+    app.connect_activate(|_| {});
     app.run();
-
     Ok(())
 }

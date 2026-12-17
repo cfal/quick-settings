@@ -1,3 +1,5 @@
+use crate::services::deviced::Radio;
+use crate::ui::radio;
 use gtk4::prelude::*;
 use gtk4::{glib, Box, Button, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow};
 use std::cell::RefCell;
@@ -30,22 +32,10 @@ pub struct BluetoothView {
 impl BluetoothView {
     pub fn new(device_client: Arc<DeviceClient>) -> Self {
         let root = Box::new(Orientation::Vertical, 12);
-        root.set_margin_top(12);
-        root.set_margin_bottom(12);
-        root.set_margin_start(12);
-        root.set_margin_end(12);
-
-        let header = Box::new(Orientation::Horizontal, 8);
-        let back_btn = Button::with_label("←");
-        back_btn.set_css_classes(&["qs-back"]);
-        let title = Label::builder()
-            .label("Bluetooth")
-            .xalign(0.0)
-            .css_classes(vec!["qs-title"])
-            .build();
-        header.append(&back_btn);
-        header.append(&title);
+        let dot = super::radio::dot();
+        let (header, back_btn) = super::heading("Bluetooth", Some(&dot));
         root.append(&header);
+        radio::add_controls(&root, &device_client, Radio::Bluetooth, dot);
 
         let scrolled = ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -67,6 +57,8 @@ impl BluetoothView {
         footer.set_halign(gtk4::Align::Fill);
 
         let status_label = Label::builder()
+            .max_width_chars(16)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
             .label("Select a device")
             .xalign(0.0)
             .css_classes(vec!["qs-secondary"])
@@ -86,6 +78,12 @@ impl BluetoothView {
         footer.append(&connect_btn);
         footer.append(&disconnect_btn);
         root.append(&footer);
+
+        let operation_error = super::error_label();
+        operation_error.set_xalign(0.0);
+        operation_error.set_wrap(true);
+        operation_error.set_visible(false);
+        root.append(&operation_error);
 
         let selection = Rc::new(RefCell::new(None));
         let devices = Rc::new(RefCell::new(Vec::new()));
@@ -146,7 +144,7 @@ impl BluetoothView {
             let root_weak = root.downgrade();
             glib::timeout_add_seconds_local(5, move || {
                 if let Some(root) = root_weak.upgrade() {
-                    if root.is_visible() {
+                    if root.is_mapped() {
                         let device = Arc::clone(&device);
                         let list = list_ref.clone();
                         let selection = selection_ref.clone();
@@ -169,7 +167,7 @@ impl BluetoothView {
                     }
                     glib::ControlFlow::Continue
                 } else {
-                    glib::ControlFlow::Continue
+                    glib::ControlFlow::Break
                 }
             });
         }
@@ -214,10 +212,21 @@ impl BluetoothView {
             let status_ref = status_label.clone();
             let connect_ref = connect_btn.clone();
             let disconnect_ref = disconnect_btn.clone();
+            let operation_error = operation_error.clone();
             connect_btn.connect_clicked(move |btn| {
                 if let Some(mac) = selection_ref.borrow().clone() {
+                    if devices_ref
+                        .borrow()
+                        .iter()
+                        .any(|d| d.mac == mac && !d.paired)
+                    {
+                        radio::launch(btn, &operation_error, &["blueman-manager"]);
+                        return;
+                    }
                     btn.set_label("Connecting...");
                     btn.set_sensitive(false);
+                    operation_error.set_visible(false);
+                    let operation_error = operation_error.clone();
                     let client = Arc::clone(&client);
                     let list = list_ref.clone();
                     let selection = selection_ref.clone();
@@ -227,7 +236,7 @@ impl BluetoothView {
                     let disconnect = disconnect_ref.clone();
                     glib::spawn_future_local(async move {
                         let handle = runtime::handle();
-                        let _ = handle
+                        let result = handle
                             .spawn({
                                 let client = Arc::clone(&client);
                                 let mac = mac.clone();
@@ -244,6 +253,13 @@ impl BluetoothView {
                             &disconnect,
                         )
                         .await;
+                        let error = match result {
+                            Ok(Ok(())) => return,
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        operation_error.set_text(&error);
+                        operation_error.set_visible(true);
                     });
                 }
             });
@@ -257,10 +273,13 @@ impl BluetoothView {
             let status_ref = status_label.clone();
             let connect_ref = connect_btn.clone();
             let disconnect_ref = disconnect_btn.clone();
+            let operation_error = operation_error.clone();
             disconnect_btn.connect_clicked(move |btn| {
                 if let Some(mac) = selection_ref.borrow().clone() {
                     btn.set_label("Disconnecting...");
                     btn.set_sensitive(false);
+                    operation_error.set_visible(false);
+                    let operation_error = operation_error.clone();
                     let client = Arc::clone(&client);
                     let list = list_ref.clone();
                     let selection = selection_ref.clone();
@@ -270,7 +289,7 @@ impl BluetoothView {
                     let disconnect = disconnect_ref.clone();
                     glib::spawn_future_local(async move {
                         let handle = runtime::handle();
-                        let _ = handle
+                        let result = handle
                             .spawn({
                                 let client = Arc::clone(&client);
                                 let mac = mac.clone();
@@ -287,6 +306,13 @@ impl BluetoothView {
                             &disconnect,
                         )
                         .await;
+                        let error = match result {
+                            Ok(Ok(())) => return,
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        operation_error.set_text(&error);
+                        operation_error.set_visible(true);
                     });
                 }
             });
@@ -315,6 +341,17 @@ async fn refresh_bluetooth_impl(
 
     match result {
         Ok(Ok(devs)) => {
+            if devs == *devices.borrow() && list.first_child().is_some() && !devs.is_empty() {
+                update_footer(
+                    selection,
+                    status_label,
+                    connect_btn,
+                    disconnect_btn,
+                    list,
+                    devices,
+                );
+                return;
+            }
             let previous = selection.borrow().clone();
             *devices.borrow_mut() = devs.clone();
 
@@ -325,7 +362,7 @@ async fn refresh_bluetooth_impl(
             if devs.is_empty() {
                 let empty_row = ListBoxRow::new();
                 let empty_label = Label::builder()
-                    .label("No devices found")
+                    .label("No known devices")
                     .xalign(0.0)
                     .css_classes(vec!["qs-secondary"])
                     .build();
@@ -349,7 +386,14 @@ async fn refresh_bluetooth_impl(
                 list.unselect_all();
             }
 
-            update_footer(selection, status_label, connect_btn, disconnect_btn, list, devices);
+            update_footer(
+                selection,
+                status_label,
+                connect_btn,
+                disconnect_btn,
+                list,
+                devices,
+            );
         }
         Ok(Err(err)) => {
             eprintln!("Failed to list bluetooth devices: {err}");
@@ -359,7 +403,7 @@ async fn refresh_bluetooth_impl(
 
             let error_row = ListBoxRow::new();
             let error_label = Label::builder()
-                .label(&format!("Error: {err}"))
+                .label(format!("Error: {err}"))
                 .xalign(0.0)
                 .css_classes(vec!["qs-secondary"])
                 .build();
@@ -367,7 +411,14 @@ async fn refresh_bluetooth_impl(
             list.append(&error_row);
             *selection.borrow_mut() = None;
             devices.borrow_mut().clear();
-            update_footer(selection, status_label, connect_btn, disconnect_btn, list, devices);
+            update_footer(
+                selection,
+                status_label,
+                connect_btn,
+                disconnect_btn,
+                list,
+                devices,
+            );
         }
         Err(err) => {
             eprintln!("Failed to join bluetooth task: {err}");
@@ -387,15 +438,25 @@ fn create_bluetooth_row(device: &BluetoothDevice) -> ListBoxRow {
     row_box.set_margin_end(12);
 
     let name_label = Label::builder()
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .hexpand(true)
+        .max_width_chars(22)
+        .tooltip_text(&device.name)
         .label(&device.name)
         .xalign(0.0)
         .css_classes(vec!["qs-primary"])
         .build();
     row_box.append(&name_label);
 
-    if device.connected {
+    {
         let status_label = Label::builder()
-            .label("Connected")
+            .label(if device.connected {
+                "Connected"
+            } else if device.paired {
+                "Paired"
+            } else {
+                "Unpaired"
+            })
             .xalign(0.0)
             .css_classes(vec!["qs-secondary"])
             .build();
@@ -422,9 +483,12 @@ fn update_footer(
             .borrow()
             .iter()
             .find(|d| d.mac == mac)
-            .map(|d| (d.connected, d.name.clone()));
+            .map(|d| (d.connected, d.paired, d.name.clone()));
 
-        if let Some((connected, name)) = connected {
+        if let Some((connected, paired, name)) = connected {
+            if !paired && !connected {
+                connect_btn.set_label("Pair…");
+            }
             let display_name = if name.is_empty() { mac.clone() } else { name };
             let label_text = if connected {
                 format!("{display_name} connected")

@@ -1,19 +1,41 @@
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::signal;
 
 use qs::services::audio::AudioService;
 use qs::services::bluetooth::BluetoothService;
-use qs::services::deviced::{default_socket_path, DaemonRequest, DaemonResponse};
+use qs::services::deviced::{default_socket_path, DaemonRequest, DaemonResponse, Radio};
 use qs::services::network::NetworkService;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let socket_path = default_socket_path();
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
+    let socket_path = default_socket_path()?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(socket_path.with_extension("lock"))?;
+    lock.try_lock()
+        .context("Another deviced instance is running")?;
+
+    // The lock serializes starts. Remove a stale socket left by a stopped daemon.
+    match fs::symlink_metadata(&socket_path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.file_type().is_socket(),
+                "Device socket path is occupied"
+            );
+            fs::remove_file(&socket_path)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
     let listener = UnixListener::bind(&socket_path)?;
@@ -74,16 +96,32 @@ async fn handle_conn(
 
     let resp: DaemonResponse<Value> = match req {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"pong": true})),
+        DaemonRequest::RadioEnabled { radio } => {
+            let result = match radio {
+                Radio::Wifi => network.wifi_enabled().await,
+                Radio::Bluetooth => bluetooth.powered().await,
+            };
+            match result {
+                Ok(enabled) => DaemonResponse::ok(json!(enabled)),
+                Err(error) => DaemonResponse::err(error.to_string()),
+            }
+        }
+        DaemonRequest::SetRadio { radio, enabled } => {
+            let result = match radio {
+                Radio::Wifi => network.set_wifi_enabled(enabled).await,
+                Radio::Bluetooth => bluetooth.set_powered(enabled).await,
+            };
+            match result {
+                Ok(enabled) => DaemonResponse::ok(json!(enabled)),
+                Err(error) => DaemonResponse::err(error.to_string()),
+            }
+        }
         DaemonRequest::WifiList => match network.get_wifi_networks().await {
             Ok(list) => DaemonResponse::ok(serde_json::to_value(&list)?),
             Err(e) => DaemonResponse::err(e.to_string()),
         },
         DaemonRequest::WifiConnected => match network.get_connected_network().await {
             Ok(conn) => DaemonResponse::ok(serde_json::to_value(&conn)?),
-            Err(e) => DaemonResponse::err(e.to_string()),
-        },
-        DaemonRequest::WifiConnect { ssid } => match network.connect_network(&ssid).await {
-            Ok(_) => DaemonResponse::ok(json!({"connected": true})),
             Err(e) => DaemonResponse::err(e.to_string()),
         },
         DaemonRequest::WifiDisconnect => match network.disconnect_network().await {
@@ -102,7 +140,8 @@ async fn handle_conn(
             Ok(_) => DaemonResponse::ok(json!({"connected": true})),
             Err(e) => DaemonResponse::err(e.to_string()),
         },
-        DaemonRequest::BluetoothDisconnect { mac } => match bluetooth.disconnect_device(&mac).await {
+        DaemonRequest::BluetoothDisconnect { mac } => match bluetooth.disconnect_device(&mac).await
+        {
             Ok(_) => DaemonResponse::ok(json!({"disconnected": true})),
             Err(e) => DaemonResponse::err(e.to_string()),
         },

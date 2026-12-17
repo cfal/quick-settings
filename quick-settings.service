@@ -1,0 +1,11 @@
+[Unit]
+Description=Quick Settings panels
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=com.niri.bar
+ExecStart=%h/scratch/quick-settings/start.sh
+TimeoutStartSec=10s
+SuccessExitStatus=143

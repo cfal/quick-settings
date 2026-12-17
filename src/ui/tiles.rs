@@ -1,13 +1,7 @@
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Image, Label, Orientation};
 
-/// Create a tile styled like GNOME 47 quick settings
-pub fn tile(icon_name: &str, primary: &str, secondary: &str) -> Button {
-    let (btn, _, _) = tile_with_labels(icon_name, primary, secondary);
-    btn
-}
-
-/// Create a tile and return it with label references for dynamic updates
+/// Return the tile, its optional radio indicator and the description.
 pub fn tile_with_labels(icon_name: &str, primary: &str, secondary: &str) -> (Button, Label, Label) {
     let button = Button::builder()
         .halign(Align::Fill)
@@ -29,21 +23,29 @@ pub fn tile_with_labels(icon_name: &str, primary: &str, secondary: &str) -> (But
     let text_box = Box::new(Orientation::Vertical, 4);
     let primary_label = Label::builder()
         .label(primary)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .xalign(0.0)
         .css_classes(vec!["qs-primary"])
         .build();
     let secondary_label = Label::builder()
         .label(secondary)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(14)
         .xalign(0.0)
         .css_classes(vec!["qs-secondary"])
         .build();
 
-    text_box.append(&primary_label);
+    let heading = Box::new(Orientation::Horizontal, 6);
+    let dot = super::radio::dot();
+    dot.set_visible(false);
+    heading.append(&primary_label);
+    heading.append(&dot);
+    text_box.append(&heading);
     text_box.append(&secondary_label);
 
     outer.append(&icon);
     outer.append(&text_box);
     button.set_child(Some(&outer));
 
-    (button, primary_label, secondary_label)
+    (button, dot, secondary_label)
 }
